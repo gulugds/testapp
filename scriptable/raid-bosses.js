@@ -452,6 +452,21 @@ function composeEgg(official, tier, isShadow) {
   return dc.getImage();
 }
 
+// Ícone do Pokémon numa bolinha da cor do nível, com o ovo do nível no canto.
+function iconWithEgg(icon, egg, color) {
+  const S = 96;
+  const dc = new DrawContext();
+  dc.size = new Size(S, S);
+  dc.opaque = false;
+  dc.respectScreenScale = true;
+  dc.setFillColor(new Color(color, 0.16));
+  dc.fillEllipse(new Rect(0, 0, S, S));
+  dc.drawImageInRect(icon, new Rect(S * 0.04, S * 0.02, S * 0.86, S * 0.86));
+  const e = S * 0.44;
+  dc.drawImageInRect(egg, new Rect(S - e, S - e, e, e));
+  return dc.getImage();
+}
+
 // Quando o ícone não carrega: bolinha com as iniciais.
 function placeholderIcon(name, color) {
   const S = 64;
@@ -677,21 +692,20 @@ if (!data || !data.entries.length) {
       if (gi < groups.length - 1) w.addSpacer(rowGap);
     });
   } else {
-    // ---- medium/large: colunas com ovo + ícone + nome ----
+    // ---- medium/large: colunas com ícone (com ovo no canto) + nome ----
     const numCols = COLS[family] || 3;
     const showHeader = family !== "medium";
     if (showHeader) addHeader(data);
-    const gap = 3;
-    const rowGap = 6;
+    const gap = 2;
+    const rowGap = 5;
     const colGap = 6;
-    const maxS = family === "medium" ? 20 : 32;
+    const maxS = family === "medium" ? 26 : 34;
     const { s, cols } = fitColumns(groups, numCols, H - 2 * PAD - (showHeader ? 18 : 0), maxS, gap, rowGap);
     const colW = Math.floor((W - 2 * PAD - (numCols - 1) * colGap) / numCols);
-    const eggS = Math.round(s * 0.75);
     // Uma fonte só para todos os nomes, do tamanho que o nome mais longo cabe.
-    const textW = colW - eggS - 3 - s - 4;
+    const textW = colW - s - 4;
     const longest = Math.max(...data.entries.map((e) => shortName(e.name).length));
-    const fontSize = Math.max(8, Math.min(family === "medium" ? 12 : 15, Math.floor(textW / (0.55 * longest))));
+    const fontSize = Math.max(8, Math.min(family === "medium" ? 14 : 16, Math.floor(textW / (0.55 * longest))));
 
     const row = w.addStack();
     row.layoutHorizontally();
@@ -702,21 +716,13 @@ if (!data || !data.entries.length) {
       col.size = new Size(colW, 0);
       blocks.forEach((b, bi) => {
         const color = eggColor(b.group.tier, b.group.isShadow);
-        const block = col.addStack();
-        block.layoutHorizontally();
-        block.topAlignContent();
-        const egg = block.addImage(eggOf.get(b.group));
-        egg.imageSize = new Size(eggS, eggS);
-        block.addSpacer(3);
-
-        const list = block.addStack();
-        list.layoutVertically();
         b.items.forEach((e, k) => {
-          if (k) list.addSpacer(gap);
-          const line = list.addStack();
+          if (k) col.addSpacer(gap);
+          const line = col.addStack();
           line.layoutHorizontally();
           line.centerAlignContent();
-          addIconCell(line, iconFor(e, color), s, color);
+          const im = line.addImage(iconWithEgg(iconFor(e, color), eggOf.get(b.group), color));
+          im.imageSize = new Size(s, s);
           line.addSpacer(4);
           const t = line.addText(shortName(e.name));
           t.font = Font.semiboldRoundedSystemFont(fontSize);
