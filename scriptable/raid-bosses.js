@@ -260,53 +260,63 @@ async function loadEntries() {
 
 // Ícones ficam salvos no aparelho: só baixa cada Pokémon uma vez.
 // Os ícones do site têm muita borda transparente (Pokémon pequenos quase
-// somem), então a borda é cortada uma vez, numa WebView, e o resultado é salvo.
+// somem), então a borda é cortada uma vez, numa WebView aberta no próprio
+// endereço das imagens (assim o canvas pode ler os pixels), e o resultado é salvo.
 const iconFile = (url, trim) =>
-  fm.joinPath(cacheDir, (trim ? "icon2-" : "img-") + url.replace(/[^a-z0-9]/gi, "_").slice(-150));
+  fm.joinPath(cacheDir, (trim ? "icon3-" : "img-") + url.replace(/[^a-z0-9]/gi, "_").slice(-150));
 
-const TRIM_JS = (list) => `(async function (list) {
-  var out = [];
-  for (var b64 of list) {
-    try {
+const TRIM_JS = (urls) => `(function (urls) {
+  function trim(url) {
+    return new Promise(function (resolve) {
       var im = new Image();
-      im.src = "data:image/png;base64," + b64;
-      await im.decode();
-      var w = im.naturalWidth, h = im.naturalHeight;
-      var c = document.createElement("canvas");
-      c.width = w; c.height = h;
-      var x = c.getContext("2d");
-      x.drawImage(im, 0, 0);
-      var d = x.getImageData(0, 0, w, h).data;
-      var minX = w, minY = h, maxX = -1, maxY = -1;
-      for (var y = 0; y < h; y++) for (var i = 0; i < w; i++) {
-        if (d[(y * w + i) * 4 + 3] > 24) {
-          if (i < minX) minX = i; if (i > maxX) maxX = i;
-          if (y < minY) minY = y; if (y > maxY) maxY = y;
-        }
-      }
-      if (maxX < 0) { out.push(null); continue; }
-      var bw = maxX - minX + 1, bh = maxY - minY + 1;
-      var side = Math.max(bw, bh), pad = Math.round(side * 0.06), S = side + 2 * pad;
-      var c2 = document.createElement("canvas");
-      c2.width = S; c2.height = S;
-      c2.getContext("2d").drawImage(c, minX, minY, bw, bh,
-        pad + (side - bw) / 2, pad + (side - bh) / 2, bw, bh);
-      out.push(c2.toDataURL("image/png").split(",")[1]);
-    } catch (e) { out.push(null); }
+      im.onerror = function () { resolve({ err: "load" }); };
+      im.onload = function () {
+        try {
+          var w = im.naturalWidth, h = im.naturalHeight;
+          var c = document.createElement("canvas");
+          c.width = w; c.height = h;
+          var x = c.getContext("2d");
+          x.drawImage(im, 0, 0);
+          var d = x.getImageData(0, 0, w, h).data;
+          var minX = w, minY = h, maxX = -1, maxY = -1;
+          for (var y = 0; y < h; y++) for (var i = 0; i < w; i++) {
+            if (d[(y * w + i) * 4 + 3] > 24) {
+              if (i < minX) minX = i; if (i > maxX) maxX = i;
+              if (y < minY) minY = y; if (y > maxY) maxY = y;
+            }
+          }
+          if (maxX < 0) return resolve({ err: "empty" });
+          var bw = maxX - minX + 1, bh = maxY - minY + 1;
+          var side = Math.max(bw, bh), pad = Math.round(side * 0.04), S = side + 2 * pad;
+          var c2 = document.createElement("canvas");
+          c2.width = S; c2.height = S;
+          c2.getContext("2d").drawImage(c, minX, minY, bw, bh,
+            pad + (side - bw) / 2, pad + (side - bh) / 2, bw, bh);
+          resolve({ b64: c2.toDataURL("image/png").split(",")[1] });
+        } catch (e) { resolve({ err: String(e) }); }
+      };
+      im.src = url;
+    });
   }
-  completion(JSON.stringify(out));
-})(${JSON.stringify(list)})`;
+  Promise.all(urls.map(trim)).then(function (r) { completion(JSON.stringify(r)); });
+})(${JSON.stringify(urls)});
+true;`;
 
-async function trimImages(imgs) {
+// Devolve, para cada URL, a imagem já cortada (ou null se não deu).
+async function trimInWebView(urls) {
   try {
     const wv = new WebView();
-    await wv.loadHTML("<html><body></body></html>");
-    const list = imgs.map((im) => Data.fromPNG(im).toBase64String());
-    const res = JSON.parse(await wv.evaluateJavaScript(TRIM_JS(list), true));
-    return res.map((b64, i) => (b64 ? Image.fromData(Data.fromBase64String(b64)) : imgs[i]));
+    const origin = urls[0].match(/^https?:\/\/[^/]+/)[0];
+    await wv.loadHTML("<html><body></body></html>", origin + "/");
+    const res = JSON.parse(await wv.evaluateJavaScript(TRIM_JS(urls), true));
+    return res.map((r, i) => {
+      if (r && r.b64) return Image.fromData(Data.fromBase64String(r.b64));
+      console.log(`Corte falhou (${r && r.err}): ${urls[i]}`);
+      return null;
+    });
   } catch (e) {
     console.log("Corte dos ícones falhou: " + e);
-    return imgs;
+    return urls.map(() => null);
   }
 }
 
@@ -328,18 +338,26 @@ async function loadIcons(urls, trim) {
     const f = iconFile(u, trim);
     return fm.fileExists(f) ? fm.readImage(f) : null;
   });
-  const missing = urls.map((u, i) => (u && !out[i] ? i : -1)).filter((i) => i >= 0);
+  const missing = [...new Set(urls.filter((u, i) => u && !out[i]))];
   if (!missing.length) return out;
 
-  const got = await Promise.all(missing.map((i) => download(urls[i])));
-  const ok = missing.filter((_, k) => got[k]);
-  let imgs = got.filter(Boolean);
-  if (trim && imgs.length) imgs = await trimImages(imgs);
-  ok.forEach((i, k) => {
-    out[i] = imgs[k];
-    fm.writeImage(iconFile(urls[i], trim), imgs[k]);
+  const got = new Map();
+  if (trim) {
+    const trimmed = await trimInWebView(missing);
+    missing.forEach((u, k) => {
+      if (!trimmed[k]) return;
+      got.set(u, trimmed[k]);
+      fm.writeImage(iconFile(u, true), trimmed[k]); // só guarda o que foi cortado
+    });
+  }
+  const rest = missing.filter((u) => !got.has(u));
+  const raw = await Promise.all(rest.map(download));
+  rest.forEach((u, k) => {
+    if (!raw[k]) return;
+    got.set(u, raw[k]);
+    if (!trim) fm.writeImage(iconFile(u, false), raw[k]);
   });
-  return out;
+  return urls.map((u, i) => out[i] || (u && got.get(u)) || null);
 }
 
 // ---- desenho ----
@@ -461,8 +479,8 @@ function iconWithEgg(icon, egg, color) {
   dc.respectScreenScale = true;
   dc.setFillColor(new Color(color, 0.16));
   dc.fillEllipse(new Rect(0, 0, S, S));
-  dc.drawImageInRect(icon, new Rect(S * 0.04, S * 0.02, S * 0.86, S * 0.86));
-  const e = S * 0.44;
+  dc.drawImageInRect(icon, new Rect(S * 0.04, S * 0.04, S * 0.92, S * 0.92));
+  const e = S * 0.3;
   dc.drawImageInRect(egg, new Rect(S - e, S - e, e, e));
   return dc.getImage();
 }
@@ -587,7 +605,7 @@ if (!family) {
 // Tamanho real dos widgets (em pontos) conforme a tela do iPhone.
 // [largura da tela, pequeno, largura do médio/grande, altura do grande]
 const WIDGET_TABLE = [
-  [440, 170, 364, 382],
+  [440, 175, 377, 395],
   [430, 170, 364, 382],
   [428, 170, 364, 382],
   [414, 169, 360, 379],
@@ -696,16 +714,16 @@ if (!data || !data.entries.length) {
     const numCols = COLS[family] || 3;
     const showHeader = family !== "medium";
     if (showHeader) addHeader(data);
-    const gap = 2;
-    const rowGap = 5;
+    const gap = 1;
+    const rowGap = 3;
     const colGap = 6;
-    const maxS = family === "medium" ? 26 : 34;
+    const maxS = family === "medium" ? 30 : 40;
     const { s, cols } = fitColumns(groups, numCols, H - 2 * PAD - (showHeader ? 18 : 0), maxS, gap, rowGap);
     const colW = Math.floor((W - 2 * PAD - (numCols - 1) * colGap) / numCols);
     // Uma fonte só para todos os nomes, do tamanho que o nome mais longo cabe.
     const textW = colW - s - 4;
     const longest = Math.max(...data.entries.map((e) => shortName(e.name).length));
-    const fontSize = Math.max(8, Math.min(family === "medium" ? 14 : 16, Math.floor(textW / (0.55 * longest))));
+    const fontSize = Math.max(8, Math.min(family === "medium" ? 15 : 17, Math.floor(textW / (0.55 * longest))));
 
     const row = w.addStack();
     row.layoutHorizontally();
