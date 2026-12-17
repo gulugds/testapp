@@ -430,16 +430,84 @@ function fitLayout(groups, availW, availH, gap, rowGap) {
   return { s: 10, perLine: Math.max(1, Math.floor((availW - 14 + gap) / (10 + gap))) };
 }
 
+// Medium/large: distribui os níveis em colunas. Cada bloco é [ovo] + lista de
+// [ícone nome]. Um nível pode continuar na coluna seguinte (o ovo se repete).
+function packColumns(groups, numCols, s, capH, gap, rowGap) {
+  const cols = [[]];
+  let h = 0;
+  for (const g of groups) {
+    let i = 0;
+    while (i < g.items.length) {
+      const col = cols[cols.length - 1];
+      const add = (col.length ? rowGap : 0) + s;
+      if (h + add > capH) {
+        if (cols.length === numCols) return null;
+        cols.push([]);
+        h = 0;
+        continue;
+      }
+      const block = { group: g, items: [g.items[i++]] };
+      h += add;
+      while (i < g.items.length && h + gap + s <= capH) {
+        block.items.push(g.items[i++]);
+        h += gap + s;
+      }
+      col.push(block);
+      if (i < g.items.length) {
+        if (cols.length === numCols) return null;
+        cols.push([]);
+        h = 0;
+      }
+    }
+  }
+  return cols;
+}
+
+// Maior ícone possível e, com ele, colunas o mais equilibradas possível.
+function fitColumns(groups, numCols, availH, maxS, gap, rowGap) {
+  for (let s = maxS; s >= 10; s--) {
+    if (!packColumns(groups, numCols, s, availH, gap, rowGap)) continue;
+    let cap = availH;
+    while (cap > s && packColumns(groups, numCols, s, cap - 1, gap, rowGap)) cap--;
+    return { s, cols: packColumns(groups, numCols, s, cap, gap, rowGap) };
+  }
+  return { s: 10, cols: packColumns(groups, numCols, 10, 10000, gap, rowGap) };
+}
+
+// O ovo/selo já indica Shadow e Mega, então o prefixo sai para caber o nome.
+const shortName = (n) => n.replace(/^(shadow|mega)\s+/i, "");
+
+function addIconCell(stack, img, s, color) {
+  const cell = stack.addStack();
+  cell.size = new Size(s, s);
+  cell.cornerRadius = s / 2;
+  cell.backgroundColor = new Color(color, 0.16);
+  cell.centerAlignContent();
+  const im = cell.addImage(img);
+  im.imageSize = new Size(s, s);
+}
+
 // ---- widget ----
 
 const data = await loadEntries();
-const family = config.widgetFamily || "small";
+
+// Rodando dentro do app: pergunta qual tamanho mostrar na prévia.
+let family = config.widgetFamily;
+if (!family) {
+  const a = new Alert();
+  a.title = "Prévia do widget";
+  ["Pequeno", "Médio", "Grande"].forEach((t) => a.addAction(t));
+  a.addCancelAction("Cancelar");
+  family = ["small", "medium", "large"][await a.presentSheet()] || "small";
+}
+
 const SIZES = {
   small: [155, 155],
   medium: [329, 155],
   large: [329, 345],
   extraLarge: [690, 345],
 };
+const COLS = { medium: 3, large: 2, extraLarge: 4 };
 const [W, H] = SIZES[family] || SIZES.small;
 const PAD = 10;
 
@@ -452,6 +520,20 @@ w.setPadding(PAD, PAD, PAD, PAD);
 w.url = PAGE_URL;
 w.refreshAfterDate = new Date(Date.now() + 6 * 60 * 60 * 1000); // sugestão; o iOS decide
 
+function addHeader(data) {
+  const head = w.addStack();
+  head.centerAlignContent();
+  const title = head.addText("RAIDS");
+  title.font = Font.heavyRoundedSystemFont(11);
+  title.textColor = new Color("#FFFFFF", 0.9);
+  head.addSpacer();
+  const upd = head.addDate(new Date(data.time));
+  upd.applyTimeStyle();
+  upd.font = Font.mediumRoundedSystemFont(9);
+  upd.textColor = new Color("#FFFFFF", 0.4);
+  w.addSpacer(4);
+}
+
 if (!data || !data.entries.length) {
   w.addSpacer();
   const t = w.addText("Não consegui ler a lista de raids");
@@ -463,61 +545,95 @@ if (!data || !data.entries.length) {
   const groups = groupEntries(data.entries);
   const icons = await Promise.all(data.entries.map((e) => loadIcon(e.img)));
   const iconOf = new Map(data.entries.map((e, i) => [e, icons[i]]));
-  const eggImgs = await Promise.all(groups.map((g) => loadIcon(EGG_ICONS[g.tier])));
+  const eggOfficial = await Promise.all(groups.map((g) => loadIcon(EGG_ICONS[g.tier])));
+  const eggOf = new Map(groups.map((g, i) => [g, composeEgg(eggOfficial[i], g.tier, g.isShadow)]));
+  const iconFor = (e, color) => iconOf.get(e) || placeholderIcon(e.name, color);
 
-  // Cabeçalho só onde há espaço (medium/large ou poucas linhas no small)
-  const showHeader = family !== "small" || groups.length <= 4;
-  const headerH = showHeader ? 18 : 0;
-  if (showHeader) {
-    const head = w.addStack();
-    head.centerAlignContent();
-    const title = head.addText("RAIDS");
-    title.font = Font.heavyRoundedSystemFont(11);
-    title.textColor = new Color("#FFFFFF", 0.9);
-    head.addSpacer();
-    const upd = head.addDate(new Date(data.time));
-    upd.applyTimeStyle();
-    upd.font = Font.mediumRoundedSystemFont(9);
-    upd.textColor = new Color("#FFFFFF", 0.4);
-    w.addSpacer(4);
-  }
+  if (family === "small") {
+    // ---- small: uma linha por nível, só ícones ----
+    const showHeader = groups.length <= 4;
+    if (showHeader) addHeader(data);
+    const gap = 2;
+    const rowGap = 3;
+    const { s, perLine } = fitLayout(groups, W - 2 * PAD, H - 2 * PAD - (showHeader ? 18 : 0), gap, rowGap);
 
-  const gap = 2;
-  const rowGap = 3;
-  const { s, perLine } = fitLayout(groups, W - 2 * PAD, H - 2 * PAD - headerH, gap, rowGap);
-  const eggW = s;
+    groups.forEach((g, gi) => {
+      const color = eggColor(g.tier, g.isShadow);
+      const row = w.addStack();
+      row.layoutHorizontally();
+      row.centerAlignContent();
+      const egg = row.addImage(eggOf.get(g));
+      egg.imageSize = new Size(s, s);
+      row.addSpacer(4);
 
-  groups.forEach((g, gi) => {
-    const color = eggColor(g.tier, g.isShadow);
+      const lines = row.addStack();
+      lines.layoutVertically();
+      for (let i = 0; i < g.items.length; i += perLine) {
+        const line = lines.addStack();
+        line.layoutHorizontally();
+        line.centerAlignContent();
+        g.items.slice(i, i + perLine).forEach((e, k) => {
+          if (k) line.addSpacer(gap);
+          addIconCell(line, iconFor(e, color), s, color);
+        });
+        if (i + perLine < g.items.length) lines.addSpacer(gap);
+      }
+      row.addSpacer();
+      if (gi < groups.length - 1) w.addSpacer(rowGap);
+    });
+  } else {
+    // ---- medium/large: colunas com ovo + ícone + nome ----
+    const numCols = COLS[family] || 3;
+    const showHeader = family !== "medium";
+    if (showHeader) addHeader(data);
+    const gap = 3;
+    const rowGap = 6;
+    const colGap = 8;
+    const maxS = family === "medium" ? 26 : 34;
+    const { s, cols } = fitColumns(groups, numCols, H - 2 * PAD - (showHeader ? 18 : 0), maxS, gap, rowGap);
+    const colW = Math.floor((W - 2 * PAD - (numCols - 1) * colGap) / numCols);
+    const eggS = Math.round(s * 0.9);
+    const fontSize = Math.max(8, Math.min(14, Math.round(s * 0.5)));
+
     const row = w.addStack();
     row.layoutHorizontally();
-    row.centerAlignContent();
+    row.topAlignContent();
+    cols.forEach((blocks, ci) => {
+      const col = row.addStack();
+      col.layoutVertically();
+      col.size = new Size(colW, 0);
+      blocks.forEach((b, bi) => {
+        const color = eggColor(b.group.tier, b.group.isShadow);
+        const block = col.addStack();
+        block.layoutHorizontally();
+        block.topAlignContent();
+        const egg = block.addImage(eggOf.get(b.group));
+        egg.imageSize = new Size(eggS, eggS);
+        block.addSpacer(3);
 
-    const egg = row.addImage(composeEgg(eggImgs[gi], g.tier, g.isShadow));
-    egg.imageSize = new Size(eggW, eggW);
-    row.addSpacer(4);
-
-    const lines = row.addStack();
-    lines.layoutVertically();
-    for (let i = 0; i < g.items.length; i += perLine) {
-      const line = lines.addStack();
-      line.layoutHorizontally();
-      line.centerAlignContent();
-      g.items.slice(i, i + perLine).forEach((e, k) => {
-        if (k) line.addSpacer(gap);
-        const cell = line.addStack();
-        cell.size = new Size(s, s);
-        cell.cornerRadius = s / 2;
-        cell.backgroundColor = new Color(color, 0.16);
-        cell.centerAlignContent();
-        const img = cell.addImage(iconOf.get(e) || placeholderIcon(e.name, color));
-        img.imageSize = new Size(s, s);
+        const list = block.addStack();
+        list.layoutVertically();
+        b.items.forEach((e, k) => {
+          if (k) list.addSpacer(gap);
+          const line = list.addStack();
+          line.layoutHorizontally();
+          line.centerAlignContent();
+          addIconCell(line, iconFor(e, color), s, color);
+          line.addSpacer(4);
+          const t = line.addText(shortName(e.name));
+          t.font = Font.semiboldRoundedSystemFont(fontSize);
+          t.textColor = new Color(color);
+          t.lineLimit = 1;
+          t.minimumScaleFactor = 0.5;
+          line.addSpacer();
+        });
+        if (bi < blocks.length - 1) col.addSpacer(rowGap);
       });
-      if (i + perLine < g.items.length) lines.addSpacer(gap);
-    }
+      col.addSpacer();
+      if (ci < cols.length - 1) row.addSpacer(colGap);
+    });
     row.addSpacer();
-    if (gi < groups.length - 1) w.addSpacer(rowGap);
-  });
+  }
   w.addSpacer();
 }
 

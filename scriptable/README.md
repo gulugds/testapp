@@ -1,6 +1,6 @@
 # Widget Raid Bosses (Scriptable)
 
-Widget **small** do iOS que mostra os chefes de raid atuais do Pokémon GO
+Widget do iOS (pequeno, médio ou grande) que mostra os chefes de raid atuais do Pokémon GO
 (fonte: leekduck.com/raid-bosses), uma linha por nível:
 **ovo do nível + ícones dos Pokémon**. Raids Shadow aparecem com um selo roxo "S" no ovo.
 
@@ -20,3 +20,11 @@ levar uns 5 minutos para servir a versão nova). Sem internet, usa a última có
 - `raid-bosses.js`: o widget de fato (leitura da página, layout, cores).
 
 Para ver o log (lista lida, URLs dos ícones), rode o script dentro do app Scriptable.
+
+## Tamanhos
+
+- **Pequeno**: uma linha por nível, ovo + ícones (sem nomes).
+- **Médio**: 3 colunas com ovo + ícone + nome.
+- **Grande**: 2 colunas com ícones maiores, nomes e horário da atualização.
+
+Rodando dentro do app, o script pergunta qual tamanho mostrar na prévia.
