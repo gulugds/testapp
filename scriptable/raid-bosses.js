@@ -259,23 +259,87 @@ async function loadEntries() {
 }
 
 // Ícones ficam salvos no aparelho: só baixa cada Pokémon uma vez.
-async function loadIcon(url) {
-  if (!url) return null;
-  const file = fm.joinPath(cacheDir, "img-" + url.replace(/[^a-z0-9]/gi, "_").slice(-150));
-  if (fm.fileExists(file)) {
-    const img = fm.readImage(file);
-    if (img) return img;
+// Os ícones do site têm muita borda transparente (Pokémon pequenos quase
+// somem), então a borda é cortada uma vez, numa WebView, e o resultado é salvo.
+const iconFile = (url, trim) =>
+  fm.joinPath(cacheDir, (trim ? "icon2-" : "img-") + url.replace(/[^a-z0-9]/gi, "_").slice(-150));
+
+const TRIM_JS = (list) => `(async function (list) {
+  var out = [];
+  for (var b64 of list) {
+    try {
+      var im = new Image();
+      im.src = "data:image/png;base64," + b64;
+      await im.decode();
+      var w = im.naturalWidth, h = im.naturalHeight;
+      var c = document.createElement("canvas");
+      c.width = w; c.height = h;
+      var x = c.getContext("2d");
+      x.drawImage(im, 0, 0);
+      var d = x.getImageData(0, 0, w, h).data;
+      var minX = w, minY = h, maxX = -1, maxY = -1;
+      for (var y = 0; y < h; y++) for (var i = 0; i < w; i++) {
+        if (d[(y * w + i) * 4 + 3] > 24) {
+          if (i < minX) minX = i; if (i > maxX) maxX = i;
+          if (y < minY) minY = y; if (y > maxY) maxY = y;
+        }
+      }
+      if (maxX < 0) { out.push(null); continue; }
+      var bw = maxX - minX + 1, bh = maxY - minY + 1;
+      var side = Math.max(bw, bh), pad = Math.round(side * 0.06), S = side + 2 * pad;
+      var c2 = document.createElement("canvas");
+      c2.width = S; c2.height = S;
+      c2.getContext("2d").drawImage(c, minX, minY, bw, bh,
+        pad + (side - bw) / 2, pad + (side - bh) / 2, bw, bh);
+      out.push(c2.toDataURL("image/png").split(",")[1]);
+    } catch (e) { out.push(null); }
   }
+  completion(JSON.stringify(out));
+})(${JSON.stringify(list)})`;
+
+async function trimImages(imgs) {
+  try {
+    const wv = new WebView();
+    await wv.loadHTML("<html><body></body></html>");
+    const list = imgs.map((im) => Data.fromPNG(im).toBase64String());
+    const res = JSON.parse(await wv.evaluateJavaScript(TRIM_JS(list), true));
+    return res.map((b64, i) => (b64 ? Image.fromData(Data.fromBase64String(b64)) : imgs[i]));
+  } catch (e) {
+    console.log("Corte dos ícones falhou: " + e);
+    return imgs;
+  }
+}
+
+async function download(url) {
   try {
     const req = new Request(url);
     req.timeoutInterval = 8;
-    const img = await req.loadImage();
-    fm.writeImage(file, img);
-    return img;
+    return await req.loadImage();
   } catch (e) {
     console.log("Ícone falhou: " + url);
     return null;
   }
+}
+
+// Carrega vários ícones de uma vez (do cache ou da internet).
+async function loadIcons(urls, trim) {
+  const out = urls.map((u) => {
+    if (!u) return null;
+    const f = iconFile(u, trim);
+    return fm.fileExists(f) ? fm.readImage(f) : null;
+  });
+  const missing = urls.map((u, i) => (u && !out[i] ? i : -1)).filter((i) => i >= 0);
+  if (!missing.length) return out;
+
+  const got = await Promise.all(missing.map((i) => download(urls[i])));
+  const ok = missing.filter((_, k) => got[k]);
+  let imgs = got.filter(Boolean);
+  if (trim && imgs.length) imgs = await trimImages(imgs);
+  ok.forEach((i, k) => {
+    out[i] = imgs[k];
+    fm.writeImage(iconFile(urls[i], trim), imgs[k]);
+  });
+  return out;
 }
 
 // ---- desenho ----
@@ -475,7 +539,11 @@ function fitColumns(groups, numCols, availH, maxS, gap, rowGap) {
 }
 
 // O ovo/selo já indica Shadow e Mega, então o prefixo sai para caber o nome.
-const shortName = (n) => n.replace(/^(shadow|mega)\s+/i, "");
+const REGIONS = { Alolan: "A.", Galarian: "G.", Hisuian: "H.", Paldean: "P." };
+const shortName = (n) =>
+  n
+    .replace(/^(shadow|mega)\s+/i, "")
+    .replace(/^(Alolan|Galarian|Hisuian|Paldean)\s+/, (_, r) => REGIONS[r] + " ");
 
 function addIconCell(stack, img, s, color) {
   const cell = stack.addStack();
@@ -501,12 +569,39 @@ if (!family) {
   family = ["small", "medium", "large"][await a.presentSheet()] || "small";
 }
 
-const SIZES = {
-  small: [155, 155],
-  medium: [329, 155],
-  large: [329, 345],
-  extraLarge: [690, 345],
-};
+// Tamanho real dos widgets (em pontos) conforme a tela do iPhone.
+// [largura da tela, pequeno, largura do médio/grande, altura do grande]
+const WIDGET_TABLE = [
+  [440, 170, 364, 382],
+  [430, 170, 364, 382],
+  [428, 170, 364, 382],
+  [414, 169, 360, 379],
+  [402, 162, 348, 362],
+  [393, 158, 338, 354],
+  [390, 158, 338, 354],
+  [375, 155, 329, 345],
+  [360, 155, 329, 345],
+  [320, 141, 292, 311],
+];
+function widgetSizes() {
+  let sw = 390, sh = 844;
+  try {
+    const sz = Device.screenSize();
+    sw = Math.min(sz.width, sz.height);
+    sh = Math.max(sz.width, sz.height);
+  } catch (e) {}
+  let row = WIDGET_TABLE.reduce((best, r) => (Math.abs(r[0] - sw) < Math.abs(best[0] - sw) ? r : best));
+  if (sw === 414 && sh < 800) row = [414, 159, 348, 357]; // Plus (8/7/6s)
+  if (sw === 375 && sh < 700) row = [375, 148, 321, 324]; // 8/SE
+  const [, sm, wide, lg] = row;
+  return {
+    small: [sm, sm],
+    medium: [wide, sm],
+    large: [wide, lg],
+    extraLarge: [wide * 2 + 16, lg],
+  };
+}
+const SIZES = widgetSizes();
 const COLS = { medium: 3, large: 2, extraLarge: 4 };
 const [W, H] = SIZES[family] || SIZES.small;
 const PAD = 10;
@@ -543,9 +638,9 @@ if (!data || !data.entries.length) {
   w.addSpacer();
 } else {
   const groups = groupEntries(data.entries);
-  const icons = await Promise.all(data.entries.map((e) => loadIcon(e.img)));
+  const icons = await loadIcons(data.entries.map((e) => e.img), true);
   const iconOf = new Map(data.entries.map((e, i) => [e, icons[i]]));
-  const eggOfficial = await Promise.all(groups.map((g) => loadIcon(EGG_ICONS[g.tier])));
+  const eggOfficial = await loadIcons(groups.map((g) => EGG_ICONS[g.tier]), false);
   const eggOf = new Map(groups.map((g, i) => [g, composeEgg(eggOfficial[i], g.tier, g.isShadow)]));
   const iconFor = (e, color) => iconOf.get(e) || placeholderIcon(e.name, color);
 
@@ -588,12 +683,15 @@ if (!data || !data.entries.length) {
     if (showHeader) addHeader(data);
     const gap = 3;
     const rowGap = 6;
-    const colGap = 8;
-    const maxS = family === "medium" ? 26 : 34;
+    const colGap = 6;
+    const maxS = family === "medium" ? 20 : 32;
     const { s, cols } = fitColumns(groups, numCols, H - 2 * PAD - (showHeader ? 18 : 0), maxS, gap, rowGap);
     const colW = Math.floor((W - 2 * PAD - (numCols - 1) * colGap) / numCols);
-    const eggS = Math.round(s * 0.9);
-    const fontSize = Math.max(8, Math.min(14, Math.round(s * 0.5)));
+    const eggS = Math.round(s * 0.75);
+    // Uma fonte só para todos os nomes, do tamanho que o nome mais longo cabe.
+    const textW = colW - eggS - 3 - s - 4;
+    const longest = Math.max(...data.entries.map((e) => shortName(e.name).length));
+    const fontSize = Math.max(8, Math.min(family === "medium" ? 12 : 15, Math.floor(textW / (0.55 * longest))));
 
     const row = w.addStack();
     row.layoutHorizontally();
@@ -624,7 +722,7 @@ if (!data || !data.entries.length) {
           t.font = Font.semiboldRoundedSystemFont(fontSize);
           t.textColor = new Color(color);
           t.lineLimit = 1;
-          t.minimumScaleFactor = 0.5;
+          t.minimumScaleFactor = 0.85;
           line.addSpacer();
         });
         if (bi < blocks.length - 1) col.addSpacer(rowGap);
